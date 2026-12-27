@@ -5,8 +5,23 @@ tells you which ink runs low. You need no account and no subscription, and your 
 
 ![Unjam on a phone: the printer and its ink, a scan that runs, and two scanned pages](docs/phone.png)
 
-> **Early version.** I tested it against a pretend printer that answers with the replies of real models from HP,
-> Kyocera and Xerox. If you try it with yours, [tell me how it went](../../issues), and name the model.
+## Download
+
+| System | File |
+|---|---|
+| Mac, Apple silicon or Intel | [Unjam for Mac](https://github.com/GeronimoCastano/unjam/releases/download/v0.1.0/unjam-0.1.0-macos.dmg) (10 MB) |
+| Windows, 64-bit | [Unjam for Windows](https://github.com/GeronimoCastano/unjam/releases/download/v0.1.0/unjam-0.1.0-windows-x64.zip) (7 MB) |
+| Linux, x86_64 | [AppImage](https://github.com/GeronimoCastano/unjam/releases/download/v0.1.0/unjam-0.1.0-linux-x86_64.AppImage), [.deb](https://github.com/GeronimoCastano/unjam/releases/download/v0.1.0/unjam-0.1.0-linux-x86_64.deb) or [.tar.gz](https://github.com/GeronimoCastano/unjam/releases/download/v0.1.0/unjam-0.1.0-linux-x86_64.tar.gz) |
+
+With Homebrew: `brew install GeronimoCastano/kestrel/unjam`
+
+I have not signed the downloads yet, so your system asks before it opens Unjam the first time. On a Mac, open it once,
+then go to System Settings, Privacy & Security, and choose Open Anyway. On Windows, choose More info, then Run anyway.
+For a phone, build it from the source for now.
+
+> **Early version, and I need your printer.** I own none, so I test with a pretend printer that answers with the
+> replies of real models from HP, Kyocera and Xerox. If you try Unjam with yours,
+> [tell me the model and how it went](https://github.com/GeronimoCastano/unjam/issues/new?template=printer.yml).
 
 ## What it does
 
@@ -14,9 +29,7 @@ tells you which ink runs low. You need no account and no subscription, and your 
 - Scans from the glass or the feeder, several pages in a row, and saves them as one PDF.
 - Shows the ink or toner that the printer reports.
 - Prints a photo through the print dialog of your system.
-- Runs on macOS, Windows, Linux, iPhone, iPad and Android. The Mac version packs into 5 MB.
-
-I have built the Windows version but not run it yet.
+- Runs on macOS, Windows, Linux, iPhone, iPad and Android.
 
 Your printer has to speak eSCL (AirScan) for scans and IPP (AirPrint) for ink. Many network printers do.
 Unjam does not see a printer that has only a USB cable, or one that takes scans over HTTPS alone.

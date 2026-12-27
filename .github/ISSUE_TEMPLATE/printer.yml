@@ -1,0 +1,25 @@
+name: How did your printer do?
+description: Tell me the model and what worked. A report that all went well helps too.
+title: "Printer: "
+labels: [printer]
+body:
+  - type: input
+    id: model
+    attributes: { label: Printer model, placeholder: HP LaserJet MFP M426fdn }
+    validations: { required: true }
+  - type: checkboxes
+    id: worked
+    attributes:
+      label: What worked?
+      options:
+        - label: Unjam found the printer
+        - label: Scan from the glass
+        - label: Scan from the feeder
+        - label: Ink or toner levels
+        - label: Print a photo
+  - type: input
+    id: system
+    attributes: { label: Your system, placeholder: macOS 26 }
+  - type: textarea
+    id: more
+    attributes: { label: What went wrong, if anything? }
