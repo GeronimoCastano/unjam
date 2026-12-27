@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.GeronimoCastano/unjam",
+  "title": "Unjam",
+  "description": "Scan with your own network printer, read its ink levels and save the pages as one PDF.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/GeronimoCastano/unjam",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/GeronimoCastano/unjam",
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/GeronimoCastano/unjam/releases/download/v0.1.0/unjam-0.1.0.mcpb",
+      "fileSha256": "836e194d0445a9e0fb849614291e55d6bce3b70176614ef5c266db331148fa92",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
