@@ -58,7 +58,7 @@ APP_TITLE=Unjam APP_PLIST=../unjam/unjam.plist \
 ```
 
 Replace `macos` with `linux`, `windows`, `ios` or `android` for the others. The guide
-[App stores](https://geronimocastano.github.io/kestrel-ui/guides/stores/) covers the stores.
+[App stores](https://github.com/GeronimoCastano/kestrel-ui/blob/main/docs/site/guides/stores.md) covers the stores.
 
 Run the tests from the `unjam` folder:
 
