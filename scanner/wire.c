@@ -1,3 +1,7 @@
+/* Linux hides the network calls from strict C11 without this. */
+#if !defined(_GNU_SOURCE) && defined(__linux__)
+#define _GNU_SOURCE 1
+#endif
 #include "wire.h"
 
 #include <stdatomic.h>
