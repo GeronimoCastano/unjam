@@ -87,6 +87,9 @@ jobs:
       - name: Scan with the download
         run: |
           mkdir -p try && gh release download "$TAG" --pattern "*${{ matrix.file }}*" --dir try
-          cd try && unzip -q ./*.zip && cd ..
           PY=$(command -v python3 || command -v python)
+          case "$RUNNER_OS" in
+            macOS) ditto -xk try/*.zip try ;;
+            *) "$PY" -c "import glob, zipfile; zipfile.ZipFile(glob.glob('try/*.zip')[0]).extractall('try')" ;;
+          esac
           "$PY" tests/package/run.py "try/${{ matrix.program }}"

@@ -1,5 +1,5 @@
 # Drives a packaged Unjam against the stand-in printer: run.py PROGRAM. Uses the command line and the MCP server.
-import json, os, pathlib, subprocess as sp, sys, tempfile, threading, time
+import json, os, pathlib, socket, subprocess as sp, sys, tempfile, threading, time
 app_path = str(pathlib.Path(sys.argv[1]).resolve())
 here = pathlib.Path(__file__).parent
 work = pathlib.Path(tempfile.mkdtemp())
@@ -9,7 +9,9 @@ threading.Timer(80, lambda: (print('too slow', flush=True), os._exit(9))).start(
 log = work / 'printer.log'
 printer = sp.Popen([sys.executable, str(here / 'printer.py'), str(here.parent.parent / 'devices/hp-laserjet-mfp-m426fdn.xml'),
                     str(here.parent / 'data/page.jpg'), '3', '0.3', '8641', str(log)])
-time.sleep(1)
+for _ in range(100):
+    try: socket.create_connection(('127.0.0.1', 8641), 1).close(); break
+    except OSError: time.sleep(.1)
 app = sp.Popen([app_path], env=env)
 time.sleep(4)
 

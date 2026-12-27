@@ -1,5 +1,5 @@
 # A stand-in printer: eSCL with the capability file of a real model, a JPEG page and IPP ink levels.
-import http.server,struct,sys,time,threading
+import http.server,socketserver,struct,sys,time,threading
 caps=open(sys.argv[1],'rb').read(); page=open(sys.argv[2],'rb').read(); pages=int(sys.argv[3]); slow=float(sys.argv[4]); port=int(sys.argv[5])
 left=[0]; log=open(sys.argv[6],'w')
 def ipp(body):
@@ -32,4 +32,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if s.path=='/ipp/print': return s.out(200,ipp(b))
         assert b'ScanSettings' in b; left[0]=pages; s.out(201,Location=f'http://localhost:{port}/eSCL/ScanJobs/1')
     def do_DELETE(s): left[0]=0; s.out(200)
-http.server.ThreadingHTTPServer(('127.0.0.1',port),H).serve_forever()
+class Server(http.server.ThreadingHTTPServer):
+    # The usual way looks up this computer's name first, which takes many seconds on some machines.
+    def server_bind(s): socketserver.TCPServer.server_bind(s); s.server_name,s.server_port='localhost',port
+Server(('127.0.0.1',port),H).serve_forever()
