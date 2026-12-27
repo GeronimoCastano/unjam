@@ -57,6 +57,7 @@ function cancelsAScan() : void or Error with Effects {
 @test
 function goesBack() : void or Error with Effects {
     let mut app := testApp(sample(), view, width = 390, height = 760, onStart = start)?
+    app.state.isPhone = true
     app.click("Example printer. Choose a printer")?
     app.back()?
     assertTrue(app.state.screen == Screen.Home)

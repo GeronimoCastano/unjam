@@ -1,0 +1,92 @@
+# Builds the Linux version, then runs the downloads of a draft release on clean machines.
+# Start it by hand with the tag of the draft. Publish the draft when all jobs pass.
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the draft release
+        required: true
+permissions:
+  contents: write
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ inputs.tag }}
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: unjam
+      - uses: actions/checkout@v4
+        with:
+          repository: GeronimoCastano/kestrel
+          ref: 1d8566a3b8310013acd27b80afc95878dd35bc17
+          path: kestrel
+      - uses: actions/checkout@v4
+        with:
+          repository: GeronimoCastano/kestrel-ui
+          ref: c864cbff771d91b0eff8683ab525da96a162d120
+          path: kestrel-ui
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config squashfs-tools libfreetype-dev libharfbuzz-dev libfribidi-dev libunibreak-dev libsqlite3-dev libcurl4-openssl-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols libegl1-mesa-dev libgles2-mesa-dev libvulkan-dev libasound2-dev libpulse-dev xvfb
+      - name: Build Kestrel
+        run: cargo build --release --manifest-path kestrel/Cargo.toml
+      - name: Build SDL3
+        run: |
+          curl -L --fail -o /tmp/SDL3.tar.gz https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz
+          tar -xzf /tmp/SDL3.tar.gz -C /tmp
+          cmake -S /tmp/SDL3-3.4.20 -B /tmp/sdl3 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/sdl3" -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF -DSDL_INSTALL_TESTS=OFF -DSDL_X11_XSCRNSAVER=OFF -DSDL_X11_XTEST=OFF
+          cmake --build /tmp/sdl3
+          cmake --install /tmp/sdl3
+      - name: Package Unjam
+        working-directory: kestrel-ui
+        run: |
+          curl -L --fail -o /tmp/runtime https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+          export SDL_PREFIX="$HOME/sdl3" APPIMAGE_RUNTIME=/tmp/runtime
+          export APP_TITLE=Unjam APP_VERSION="${TAG#v}" APP_ICON="$GITHUB_WORKSPACE/unjam/assets/icon.png"
+          export APP_SUMMARY="Scan with any network printer" APP_CATEGORIES="Utility;Office;Scanning;" APP_LICENSES="$GITHUB_WORKSPACE/licenses"
+          mkdir -p "$APP_LICENSES" && cp ../unjam/LICENSE "$APP_LICENSES/unjam.txt" && cp ../unjam/fonts/OFL.txt "$APP_LICENSES/gabarito.txt"
+          tools/package/app.sh linux ../unjam/main.kes unjam app.unjam ../unjam
+          ls -l build/linux-x86_64/dist
+      - name: Scan with the packaged app
+        run: |
+          mkdir try && tar -xzf kestrel-ui/build/linux-x86_64/dist/*.tar.gz -C try
+          python3 unjam/tests/package/run.py try/unjam/unjam
+      - name: Install the .deb and open the window
+        run: |
+          sudo apt-get install -y ./kestrel-ui/build/linux-x86_64/dist/*.deb
+          python3 unjam/tests/package/run.py /usr/bin/unjam
+          code=0; timeout 6 xvfb-run -a unjam || code=$?
+          test "$code" = 124
+      - name: Add the files to the draft
+        run: gh release upload "$TAG" kestrel-ui/build/linux-x86_64/dist/* --clobber
+
+  downloads:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022, file: windows, program: unjam/unjam.exe }
+          - { os: windows-2025, file: windows, program: unjam/unjam.exe }
+          - { os: macos-15, file: macos.zip, program: Unjam.app/Contents/MacOS/unjam }
+          - { os: macos-15-intel, file: macos.zip, program: Unjam.app/Contents/MacOS/unjam }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan with the download
+        run: |
+          mkdir -p try && gh release download "$TAG" --pattern "*${{ matrix.file }}*" --dir try
+          cd try && unzip -q ./*.zip && cd ..
+          PY=$(command -v python3 || command -v python)
+          "$PY" tests/package/run.py "try/${{ matrix.program }}"

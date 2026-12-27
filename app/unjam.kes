@@ -54,6 +54,7 @@ public class Unjam {
     public var checks : Int = 0
     public var out : Bool = false
     public var beam : Bool = false
+    public var isPhone : Bool = onPhone()
     new(printer : String, ink : List[Level]) { this.printer = Printer(printer, ""); this.ink = ink }
 
     public function isExample() : Bool = this.printer.host == ""
@@ -906,6 +907,11 @@ function pages(s : Unjam, mut ui : Ui[Unjam]) : Node or Error {
     )
 }
 
+function onPhone() : Bool {
+    when target.os == "ios" || target.os == "android" { return true }
+    false
+}
+
 public function view(s : Unjam, mut ui : Ui[Unjam]) : Node or Error {
     if s.checks > 0 {
         ui.jobs.request(
@@ -919,8 +925,9 @@ public function view(s : Unjam, mut ui : Ui[Unjam]) : Node or Error {
             },
         )
     }
-    // Android's Back key and a swipe on an iPhone do what the button on the screen does.
-    if s.screen == Screen.Printers || s.screen == Screen.Scanning {
+    // Android's Back key and a swipe on an iPhone do what the button on the screen does. Not on a computer:
+    // there Kestrel UI also reports each call of an agent as Back, which would stop the scan.
+    if s.isPhone && (s.screen == Screen.Printers || s.screen == Screen.Scanning) {
         ui.onBack(
             t => { t.cancel() },
         )?
