@@ -1,0 +1,221 @@
+// eSCL, the way most printers since about 2010 scan over the network without a driver.
+//
+// The device describes itself in XML, takes a job as XML and gives one picture for each page.
+// Nothing here opens a connection: `Line` does, so tests can answer in place of a printer.
+import std.xml
+
+public record Answer(status : Int, body : Bytes, place : String = "")
+
+/// The way to a device. `scanner.net` talks to a real one, and `scanner.pretend` to none.
+public trait Line {
+    /// Sends a request to a path of the device.
+    public mut function ask(method : String, path : String, body : String) : Answer or
+        Error with Effects
+    /// Waits, in milliseconds.
+    public mut function pause(ms : Int) : void with Effects
+}
+
+/// A place to put paper, and what the device can do there.
+public record Source(
+    kind : String,
+    duplex : Bool,
+    colors : List[String],
+    formats : List[String],
+    resolutions : List[Int],
+    range : Option[(Int, Int)],
+    width : Int,
+    height : Int,
+)
+
+public record Device(name : String, version : String, sources : List[Source]) {
+    public function source(kind : String) : Option[Source] {
+        for (s in this.sources) {
+            if s.kind == kind { return Some(s) }
+        }
+        None
+    }
+}
+
+public record Settings(source : Source, color : String, format : String, dpi : Int)
+
+const JOBS : String = "/eSCL/ScanJobs"
+const TRIES : Int = 40
+const PAUSE : Int = 750
+const MOST_PAGES : Int = 500
+
+function words(area : xml.Element, names : List[String]) : List[String] {
+    let mut out : List[String] = []
+    for (name in names) {
+        for (e in area.all(name)) {
+            let word := e.content().trim()
+            if word != "" && !out.contains(word) { out = out + [word] }
+        }
+    }
+    out
+}
+
+function number(area : xml.Element, name : String) : Option[Int] {
+    match area.all(name).first() {
+        None => None,
+        Some(e) => match parseInt(e.content().trim()) { Error(_) => None, n => Some(n) },
+    }
+}
+
+function source(about : xml.Element, area : xml.Element, kind : String, duplex : Bool) : Source {
+    let mut resolutions : List[Int] = []
+    // eSCL 1.0 says Resolution where later versions say DiscreteResolution.
+    for (name in ["scan:DiscreteResolution", "scan:Resolution"]) {
+        for (e in area.all(name)) {
+            if let Some(n) := number(e, "scan:XResolution") {
+                if !resolutions.contains(n) { resolutions = resolutions + [n] }
+            }
+        }
+    }
+    let range := match area.all("scan:XResolutionRange").first() {
+        None => None,
+        Some(e) =>
+            match (number(e, "scan:Min"), number(e, "scan:Max")) {
+                (Some(low), Some(high)) => Some((low, high)),
+                _ => None,
+            },
+    }
+    let own := words(area, ["pwg:DocumentFormat", "scan:DocumentFormatExt"])
+    Source(
+        kind,
+        duplex,
+        words(area, ["scan:ColorMode", "scan:ColorReference"]),
+        if own.isEmpty() then words(about, ["pwg:DocumentFormat"]) else own,
+        resolutions,
+        range,
+        number(area, "scan:MaxWidth") ?? 2550,
+        number(area, "scan:MaxHeight") ?? 3300,
+    )
+}
+
+/// Reads what a device says about itself.
+public function describe(text : String) : Device or Error {
+    let about := xml.parse(text)?
+    let mut sources : List[Source] = []
+    for (
+        (name, kind, duplex) in [
+            ("scan:PlatenInputCaps", "Platen", false),
+            ("scan:AdfSimplexInputCaps", "Feeder", false),
+            ("scan:AdfDuplexInputCaps", "Feeder", true),
+        ]
+    ) {
+        if let Some(area) := about.all(name).first() {
+            sources = sources + [source(about, area, kind, duplex)]
+        }
+    }
+    if sources.isEmpty() { return Error("This printer does not say where it scans from.") }
+    Device(
+        about.textOf("pwg:MakeAndModel") ?? "Printer",
+        about.textOf("pwg:Version") ?? "2.0",
+        sources,
+    )
+}
+
+/// The settings nearest to the wish that the device accepts.
+public function settings(from : Source, color : Bool = true, dpi : Int = 300) : Settings or Error {
+    let wanted := if color then ["RGB24", "Grayscale8"] else ["Grayscale8", "RGB24"]
+    let mode := match wanted.filter(w => from.colors.contains(w)).first() {
+        Some(m) => m,
+        None => { return Error("This printer offers no color or gray scan that Unjam knows.") },
+    }
+    if !from.formats.contains("image/jpeg") {
+        return Error("This printer cannot send a scan as a JPEG picture.")
+    }
+    let mut best := 0
+    for (n in from.resolutions) {
+        if best == 0 || (n - dpi).abs() < (best - dpi).abs() { best = n }
+    }
+    if best == 0 {
+        best = match from.range {
+            Some((low, high)) => dpi.max(low).min(high),
+            None => { return Error("This printer does not say how finely it scans.") },
+        }
+    }
+    Settings(from, mode, "image/jpeg", best)
+}
+
+/// The job that asks for a scan of the whole glass.
+public function job(device : Device, s : Settings) : String {
+    let area :=
+        f"<pwg:ScanRegions><pwg:ScanRegion><pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits><pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset><pwg:Width>{s.source.width}</pwg:Width><pwg:Height>{s.source.height}</pwg:Height></pwg:ScanRegion></pwg:ScanRegions>"
+    let sides :=
+        if s.source.kind == "Feeder" then f"<scan:Duplex>{s.source.duplex}</scan:Duplex>" else ""
+    f"<?xml version=\"1.0\" encoding=\"UTF-8\"?><scan:ScanSettings xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\"><pwg:Version>{device.version}</pwg:Version>{area}<pwg:InputSource>{s.source.kind}</pwg:InputSource><scan:ColorMode>{s.color}</scan:ColorMode><pwg:DocumentFormat>{s.format}</pwg:DocumentFormat><scan:DocumentFormatExt>{s.format}</scan:DocumentFormatExt><scan:XResolution>{s.dpi}</scan:XResolution><scan:YResolution>{s.dpi}</scan:YResolution>{sides}</scan:ScanSettings>"
+}
+
+/// The path of a job on this device. Some printers name themselves localhost, or give an address
+/// that cannot be read, so only the part after the host counts.
+public function jobPath(place : String) : String or Error {
+    let at := match place.index(JOBS) {
+        Some(n) => n,
+        None => { return Error("The printer took the job but did not say where the scan is.") },
+    }
+    let path := place.slice(at, place.length()).trim()
+    if path.endsWith("/") then path.slice(0, path.length() - 1) else path
+}
+
+public function find(mut line : &dyn Line) : Device or Error with Effects {
+    let answer := line.ask("GET", "/eSCL/ScannerCapabilities", "")?
+    if answer.status != 200 {
+        return Error(f"This device does not offer driverless scanning (status {answer.status}).")
+    }
+    describe(answer.body.decodeUtf8()?)?
+}
+
+/// Scans and gives each page to `keep` as it arrives. Returns the number of pages.
+public function scan(
+    mut line : &dyn Line,
+    device : Device,
+    s : Settings,
+    mut keep : Bytes -> void or Error with Effects,
+) : Int or Error with Effects {
+    let mut tries := 0
+    let mut place := ""
+    while place == "" {
+        let answer := line.ask("POST", JOBS, job(device, s))?
+        if answer.status == 201 { place = jobPath(answer.place)? } else if answer.status == 503 &&
+            tries < TRIES { tries = tries + 1; line.pause(PAUSE) } else if answer.status == 503 {
+                return Error("The printer is busy. Try again when it has finished.")
+            } else { return Error(f"The printer refused the scan (status {answer.status}).") }
+    }
+    let pages := take(line, place, s, keep)
+    // The printer hears that the job is over also after a problem, or it stays busy.
+    let _ := line.ask("DELETE", place, "")
+    pages
+}
+
+function take(
+    mut line : &dyn Line,
+    place : String,
+    s : Settings,
+    mut keep : Bytes -> void or Error with Effects,
+) : Int or Error with Effects {
+    let mut pages := 0
+    let mut tries := 0
+    while pages < MOST_PAGES {
+        let answer := line.ask("GET", place + "/NextDocument", "")?
+        if answer.status == 200 {
+            keep(answer.body)?
+            pages = pages + 1
+            tries = 0
+            // The glass holds one page, and some printers would scan it again.
+            if s.source.kind == "Platen" { break }
+        } else if answer.status == 503 && tries < TRIES { tries = tries + 1; line.pause(PAUSE) } else if (
+            answer.status == 404 || answer.status == 410
+        ) &&
+            pages > 0 { break } else if answer.status == 404 || answer.status == 410 {
+                return Error(
+                    if s.source.kind ==
+                            "Feeder" then "The feeder is empty. Put paper in and try again."
+                        else "The printer sent no page.",
+                )
+            } else {
+                return Error(f"The printer stopped during the scan (status {answer.status}).")
+            }
+    }
+    pages
+}

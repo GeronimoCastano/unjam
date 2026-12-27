@@ -1,0 +1,943 @@
+// The four screens: the printer, the printers on this network, a scan in progress, and its pages.
+//
+// The page slides out once and stops, and the beam moves only while a scan runs, so the app draws
+// nothing while it rests.
+import app.art
+import kui.app.{ALIGN, JUSTIFY, Ui}
+import kui.print.{Page, pageBreak, printView}
+import kui.session.{AppRef, dataDirectory, fontLoad}
+import kui.ui.{EASE_OUT, InputKind, LINEAR, Node, box, column, image, row, scroll, svg, text}
+import scanner.ipp.{Level}
+import scanner.pages as sheets
+import scanner.pages.{Sheet}
+import scanner.wire
+import scanner.work
+import scanner.work.{Checkup, Order, Printer, Scan, Search}
+import std.fs
+import std.json
+
+const FACE : Int = 117
+const INK : Int = 0x17231FFF
+const BUTTER : Int = 0xFFD45EFF
+const MINT : Int = 0xBFE6D0FF
+const SKY : Int = 0xB5DCF6FF
+const TOMATO : Int = 0xF0583FFF
+const WHITE : Int = 0xFFFFFFFF
+const WIDE : double = 700.0
+const SWEEP : double = 2200.0
+
+public enum Screen { Home, Printers, Scanning, Pages }
+
+/// The state of the app. Without a chosen printer it shows an example, and its pages are drawings.
+public class Unjam {
+    public var screen : Screen = Screen.Home
+    public var printer : Printer
+    // The window, for the print dialog of a photo that someone picked.
+    public var app : Option[AppRef] = None
+    public var state : String = "Ready"
+    public var ink : List[Level]
+    public var problem : String = ""
+    // Where the pages lie. It ends with a separator.
+    public var folder : String = ""
+    public var sheets : List[Sheet] = []
+    // The drawn pages of the example.
+    public var examples : Int = 0
+    public var saved : Bool = false
+    /// Someone tapped Delete once. The next tap deletes.
+    public var sure : Bool = false
+    public var printers : List[Printer] = []
+    public var searching : Bool = false
+    public var typed : String = ""
+    // Each job runs once for each number.
+    public var scans : Int = 0
+    public var searches : Int = 0
+    public var checks : Int = 0
+    public var out : Bool = false
+    public var beam : Bool = false
+    new(printer : String, ink : List[Level]) { this.printer = Printer(printer, ""); this.ink = ink }
+
+    public function isExample() : Bool = this.printer.host == ""
+    public function pages() : Int = if this.isExample() then this.examples else this.sheets.length()
+
+    public mut function scan() : void or Error {
+        if !this.isExample() && this.printer.scan == 0 {
+            return Error("This printer offers no scanner without a driver.")
+        }
+        if this.screen == Screen.Scanning { return Error("A scan is running already.") }
+        this.screen = Screen.Scanning
+        this.beam = false
+        this.problem = ""
+        this.scans = this.scans + 1
+    }
+    public mut function cancel() : void with Effects {
+        if !this.isExample() { wire.stop() }
+        this.rest()
+    }
+    mut function rest() : void {
+        this.screen = if this.pages() > 0 then Screen.Pages else Screen.Home
+    }
+    public mut function finishExample() : void {
+        this.examples = this.examples + 1
+        this.saved = false
+        this.sure = false
+        this.rest()
+    }
+    /// Takes what a scan gave. Pages that came before a problem stay.
+    public mut function finish(done : Scan) : void {
+        this.sheets = this.sheets + done.sheets
+        if !done.sheets.isEmpty() { this.saved = false }
+        this.problem = done.problem
+        this.rest()
+    }
+    /// Ends with these pages and removes them from the device.
+    public mut function clear() : void or Error with Effects {
+        for (s in this.sheets) {
+            if fs.exists(s.path) { fs.remove(s.path)? }
+        }
+        this.sheets = []
+        this.examples = 0
+        this.saved = false
+        this.sure = false
+        this.problem = ""
+        this.screen = Screen.Home
+    }
+    public mut function look() : void {
+        this.screen = Screen.Printers
+        this.problem = ""
+        this.searching = true
+        this.searches = this.searches + 1
+    }
+    public mut function finishSearch(done : Search) : void {
+        this.searching = false
+        this.printers = done.printers
+        this.problem = done.problem
+    }
+    public mut function choose(p : Printer) : void or Error with Effects {
+        if this.screen == Screen.Scanning {
+            return Error("A scan is running. Wait for it or stop it.")
+        }
+        this.printer = p
+        this.ink = []
+        this.state = "Asking…"
+        this.problem = ""
+        this.checks = this.checks + 1
+        this.screen = if this.pages() > 0 then Screen.Pages else Screen.Home
+        fs.writeFile(this.folder + "printer.json", json.encode(p))?
+    }
+    /// Takes an address that someone typed. The device says later whether it scans and prints.
+    public mut function chooseTyped(typed : String) : void or Error with Effects {
+        let (host, port) := work.address(typed)?
+        this.choose(Printer(host, host, port, 631))?
+        this.typed = ""
+    }
+    public mut function finishCheck(done : Checkup) : void {
+        match done.health {
+            None => { this.state = "Ready to scan" },
+            Some(h) => {
+                this.state = h.state
+                this.ink = h.levels
+                if this.printer.name == this.printer.host && h.name != "" {
+                    this.printer = this.printer.update(name = h.name)
+                }
+            },
+        }
+    }
+    public mut function save(path : String) : void or Error with Effects {
+        if this.isExample() { return Error("The example printer makes no real pages.") }
+        sheets.writePdf(this.sheets, path)?
+        this.saved = true
+        this.sure = false
+    }
+
+    /// What the ink line says. A color below a fifth is low.
+    public function advice() : String {
+        let low := this.ink.filter(l => l.part < 0.2).map(l => l.name).toList()
+        if this.ink.isEmpty() then "This printer does not say"
+            else if low.isEmpty() then "Enough of each"
+            else if low.length() == 1 then f"{low[0]} is low" else f"{low.join(" and ")} are low"
+    }
+}
+
+/// An example printer, for the app without a device.
+public function sample() : Unjam =
+    Unjam(
+        "Example printer",
+        [
+            Level("Black", INK, 0.72),
+            Level("Cyan", 0x2FA7DEFF, 0.55),
+            Level("Magenta", 0xE2518FFF, 0.18),
+            Level("Yellow", BUTTER, 0.63),
+        ],
+    )
+
+/// Finds the pages and the printer of the last time.
+public function start(mut s : Unjam, app : AppRef) : void or Error with Effects {
+    s.app = Some(app)
+    s.folder = dataDirectory("Unjam")?
+    s.sheets = sheets.all(s.folder)?
+    if fs.exists(s.folder + "printer.json") {
+        let last : Printer or Error := json.decode(fs.readFile(s.folder + "printer.json")?)
+        match last {
+            Error(_) => {},
+            p => { s.choose(p)? },
+        }
+    }
+    let _ := fontLoad(app, 17, fs.resource("fonts/Gabarito.ttf").resolve()?, 400, false)?
+}
+
+record Look(back : Int, card : Int, ink : Int, mute : Int, soft : Int)
+
+function look(dark : Bool) : Look =
+    if dark then Look(0x111A18FF, 0x1D2926FF, 0xF2F6F4FF, 0xA3B4AEFF, 0x2B3A36FF)
+    else Look(0xEDF3F5FF, WHITE, INK, 0x5A6B66FF, 0xE3EBEEFF)
+
+function say(value : String, size : double, color : Int, weight : double = 600.0) : Node =
+    text(value, size = size, textColor = color, fontFamily = FACE, fontWeight = weight)
+
+function hero(s : Unjam, mut ui : Ui[Unjam], w : double, h : double) : Node {
+    if !s.out {
+        ui.after(
+            "out",
+            300.0,
+            move t => { t.out = true },
+        )
+    }
+    let shown := ui.animate("page", if s.out then 1.0 else 0.0, ms = 700.0, ease = EASE_OUT)
+    let k := ((h - 40.0) / 196.0).min((w - 48.0) / 220.0).min(1.9).max(0.4)
+    box(
+        key = "hero",
+        width = w,
+        height = h,
+        radius = 32.0,
+        fillColor = BUTTER,
+        align = ALIGN.center,
+        justify = JUSTIFY.center,
+        children =
+            [
+                box(
+                    position = 3,
+                    width = 220.0 * k,
+                    height = 196.0 * k,
+                    label = "Printer",
+                    role = "img",
+                    children =
+                        [
+                            svg(
+                                art.printer(),
+                                width = 220.0 * k,
+                                height = 196.0 * k,
+                                position = 1,
+                                left = 0.0,
+                                top = 0.0,
+                            ),
+                            box(
+                                position = 1,
+                                left = 52.0 * k,
+                                top = 112.0 * k,
+                                width = 116.0 * k,
+                                height = 80.0 * k,
+                                clip = true,
+                                children =
+                                    [
+                                        svg(
+                                            art.page(),
+                                            width = 116.0 * k,
+                                            height = 80.0 * k,
+                                            translateY = -80.0 * k * (1.0 - shown),
+                                        )
+                                    ],
+                            ),
+                            svg(
+                                art.slot(),
+                                width = 152.0 * k,
+                                height = 11.0 * k,
+                                position = 1,
+                                left = 34.0 * k,
+                                top = 106.0 * k,
+                            ),
+                        ],
+                ),
+            ],
+    )
+}
+
+function action(
+    key : String,
+    name : String,
+    about : String,
+    icon : String,
+    color : Int,
+    msg : Int,
+    w : double,
+    h : double,
+) : Node =
+    box(
+        key = key,
+        role = "button",
+        label = name,
+        msg = msg,
+        width = w,
+        height = h,
+        radius = 26.0,
+        fillColor = color,
+        padding = 20.0,
+        justify = JUSTIFY.spaceBetween,
+        cursor = 1,
+        activeVisualScale = 0.97,
+        transitionMs = 120.0,
+        children =
+            [
+                svg(icon, width = 48.0, height = 48.0),
+                column(
+                    [say(name, 25.0, INK, 700.0), say(about, 15.0, 0x33463FFF, 500.0)],
+                    gap = 1.0,
+                ),
+            ],
+    )
+
+function levels(s : Unjam, dark : Bool, w : double) : Node {
+    let c := look(dark)
+    let each := (w - 40.0 - 42.0) / 4.0
+    box(
+        key = "ink",
+        width = w,
+        height = 118.0,
+        radius = 26.0,
+        fillColor = c.card,
+        padding = 20.0,
+        gap = 16.0,
+        children =
+            [
+                row(
+                    [say("Ink", 20.0, c.ink, 700.0), say(s.advice(), 16.0, c.mute, 500.0)],
+                    justify = JUSTIFY.spaceBetween,
+                    align = ALIGN.center,
+                ),
+                row(
+                    [
+                        column(
+                            [
+                                box(
+                                    width = each,
+                                    height = 12.0,
+                                    radius = 6.0,
+                                    fillColor = c.soft,
+                                    label = f"{l.name} {(l.part * 100.0).round():.0f}%",
+                                    children =
+                                        [
+                                            box(
+                                                width = (each * l.part).max(12.0),
+                                                height = 12.0,
+                                                radius = 6.0,
+                                                fillColor =
+                                                    if dark && l.color == INK then c.ink
+                                                    else l.color,
+                                            )
+                                        ],
+                                ),
+                                say(l.name, 14.0, c.mute, 500.0),
+                            ],
+                            gap = 6.0,
+                        )
+                        for l in s.ink
+                    ],
+                    gap = 14.0,
+                ),
+            ],
+    )
+}
+
+function home(s : Unjam, mut ui : Ui[Unjam]) : Node or Error {
+    let c := look(ui.dark)
+    let w := ui.safeWidth
+    let h := ui.safeHeight
+    let edge := if w >= WIDE then 24.0 else 20.0
+    let inner := w - 2.0 * edge
+    let body := h - 100.0 - edge
+    let scan := ui.on(
+        move t => {
+            if let Error(e) := t.scan() { t.problem = e.message() }
+        },
+    )?
+    let print := ui.photos(
+        move (t, files) => match files {
+            Error(e) => { t.problem = e.message() },
+            chosen => {
+                if let Some(app) := t.app {
+                    if !chosen.isEmpty() { printView(app, chosen, photos, SHEET)? }
+                }
+            },
+        },
+    )?
+    let choose := ui.on(
+        move t => { t.look() },
+    )?
+    let place := if w >= WIDE {
+        let left := inner * 0.56
+        let right := inner - left - 14.0
+        let tall := body - 132.0 >= 330.0
+        let aw := if tall then right else (right - 14.0) / 2.0
+        let ah := if tall then (body - 146.0) / 2.0 else body - 132.0
+        let both :=
+            [
+                action("print", "Print", "A photo", art.printIcon(), SKY, print, aw, ah),
+                action("scan", "Scan", "Glass or feeder", art.scanIcon(), MINT, scan, aw, ah),
+            ]
+        row(
+            [
+                hero(s, ui, left, body),
+                column(
+                    [
+                        if tall then column(both, gap = 14.0) else row(both, gap = 14.0),
+                        levels(s, ui.dark, right),
+                    ],
+                    gap = 14.0,
+                ),
+            ],
+            gap = 14.0,
+        )
+    } else {
+        let half := (inner - 12.0) / 2.0
+        column(
+            [
+                hero(s, ui, inner, (body - 292.0).max(120.0)),
+                row(
+                    [
+                        action(
+                            "print",
+                            "Print",
+                            "A photo",
+                            art.printIcon(),
+                            SKY,
+                            print,
+                            half,
+                            150.0,
+                        ),
+                        action(
+                            "scan",
+                            "Scan",
+                            "Glass or feeder",
+                            art.scanIcon(),
+                            MINT,
+                            scan,
+                            half,
+                            150.0,
+                        ),
+                    ],
+                    gap = 12.0,
+                ),
+                levels(s, ui.dark, inner),
+            ],
+            gap = 12.0,
+        )
+    }
+    column(
+        [
+            box(
+                key = "printer",
+                role = "button",
+                label = f"{s.printer.name}. Choose a printer",
+                msg = choose, cursor = 1,
+                height = 88.0,
+                paddingTop = 12.0,
+                paddingLeft = 4.0,
+                gap = 4.0,
+                children =
+                    [
+                        say(s.printer.name, 30.0, c.ink, 700.0),
+                        row(
+                            [
+                                box(
+                                    width = 10.0,
+                                    height = 10.0,
+                                    radius = 5.0,
+                                    fillColor = if s.problem == "" then 0x35A46FFF else TOMATO,
+                                ),
+                                say(
+                                    if s.problem == "" then s.state else s.problem,
+                                    17.0,
+                                    c.mute,
+                                    500.0,
+                                ),
+                            ],
+                            gap = 8.0,
+                            align = ALIGN.center,
+                        ),
+                    ],
+            ),
+            place,
+        ],
+        width = w,
+        height = h,
+        paddingLeft = edge,
+        paddingRight = edge,
+        paddingTop = 6.0,
+        gap = 6.0,
+    )
+}
+
+function pill(key : String, name : String, msg : Int, fill : Int, color : Int, w : double) : Node =
+    box(
+        key = key,
+        role = "button",
+        label = name,
+        msg = msg,
+        width = w,
+        height = 58.0,
+        radius = 29.0,
+        fillColor = fill,
+        align = ALIGN.center,
+        justify = JUSTIFY.center,
+        cursor = 1,
+        activeVisualScale = 0.97,
+        transitionMs = 120.0,
+        children = [say(name, 19.0, color)],
+    )
+
+function scanning(s : Unjam, mut ui : Ui[Unjam]) : Node or Error {
+    ui.after(
+        f"start-{s.scans}",
+        16.0,
+        move t => { t.beam = true },
+    )
+    if s.isExample() {
+        ui.after(
+            f"done-{s.scans}",
+            SWEEP + 150.0,
+            move t => { t.finishExample() },
+        )
+    } else {
+        // The beam goes back and forth until the printer is done.
+        ui.after(
+            f"turn-{s.scans}-{s.beam}",
+            SWEEP + 60.0,
+            move t => { t.beam = !t.beam },
+        )
+        ui.jobs.request(
+            "scan",
+            s.scans,
+            json.encode(Order(s.printer.host, s.printer.scan, s.folder)),
+            move text => work.scan(text),
+            move (t, text, _percent) => {
+                let done : Scan or Error := json.decode(text)
+                t.finish(done ?? Scan(problem = "The scan ended without an answer."))
+            },
+        )
+    }
+    let at :=
+        ui.animate(
+            "beam",
+            if s.beam then 1.0 else 0.0,
+            ms = if s.beam || !s.isExample() then SWEEP else 1.0,
+            ease = LINEAR,
+        )
+    let h := (ui.safeHeight - 250.0).min(367.0).max(140.0)
+    let w := h * 270.0 / 367.0
+    column(
+        [
+            column(
+                [
+                    say("Scanning", 34.0, INK, 700.0),
+                    say(
+                        if s.isExample() then f"Page {s.examples + 1} from the glass"
+                            else s.printer.name,
+                        18.0,
+                        0x33463FFF,
+                        500.0,
+                    ),
+                ],
+                gap = 2.0,
+                align = ALIGN.center,
+            ),
+            box(
+                position = 3,
+                width = w + 32.0,
+                height = h,
+                children =
+                    [
+                        box(
+                            position = 1,
+                            left = 16.0,
+                            top = 0.0,
+                            width = w,
+                            height = h,
+                            radius = 14.0,
+                            clip = true,
+                            fillColor = WHITE,
+                            borderWidth = 3.5,
+                            borderColor = INK,
+                            children =
+                                [
+                                    svg(
+                                        art.sheet(),
+                                        width = w,
+                                        height = h,
+                                        position = 1,
+                                        left = 0.0,
+                                        top = 0.0,
+                                    ),
+                                    box(
+                                        position = 1,
+                                        left = 0.0,
+                                        top = 0.0,
+                                        width = w,
+                                        height = h,
+                                        translateY = if s.isExample() then h * at else 0.0,
+                                        fillColor = 0xF4F8F7FF,
+                                    ),
+                                ],
+                        ),
+                        box(
+                            key = "beam",
+                            position = 1,
+                            left = 0.0,
+                            top = -4.0,
+                            width = w + 32.0,
+                            height = 8.0,
+                            radius = 4.0,
+                            translateY = h * at,
+                            fillColor = TOMATO,
+                        ),
+                    ],
+            ),
+            pill(
+                "cancel",
+                "Cancel",
+                ui.on(
+                    move t => { t.cancel() },
+                )?,
+                INK,
+                WHITE,
+                150.0,
+            ),
+        ],
+        width = ui.safeWidth,
+        height = ui.safeHeight,
+        align = ALIGN.center,
+        justify = JUSTIFY.spaceAround,
+    )
+}
+
+const SHEET : Page = Page(margin = 24.0, title = "Unjam")
+
+function paths(s : Unjam) : List[String] = s.sheets.map(p => p.path).toList()
+
+// The pictures on paper, one on each page.
+function photos(files : List[String], mut ui : Ui[List[String]]) : Node or Error {
+    let mut out : List[Node] = []
+    for (i in 0..files.length()) {
+        if i > 0 { out = out + [pageBreak()] }
+        out = out + [image(f"photo-{i}", files[i], width = ui.width, height = ui.width * 1.4)]
+    }
+    column(out)
+}
+
+function paper(s : Unjam, at : Int, w : double, h : double) : Node =
+    if s.isExample() then svg(art.sheet(), width = w, height = h)
+    else image(f"sheet-{at}", s.sheets[at].path, width = w, height = h)
+
+function field(s : Unjam, mut ui : Ui[Unjam], c : Look, w : double) : Node or Error = row(
+    [
+        ui.input(
+            "address",
+            s.typed,
+            move (t, words) => { t.typed = words },
+            label = "Address",
+            placeholder = "Type its address",
+            kind = InputKind.Url,
+            onSubmit = move t => {
+                if let Error(e) := t.chooseTyped(t.typed) { t.problem = e.message() }
+            },
+            width = w - 122.0,
+            height = 58.0,
+            radius = 20.0,
+            paddingX = 18.0,
+            fontSize = 18.0,
+            fillColor = c.card,
+            textColor = c.ink,
+            placeholderColor = c.mute,
+        ),
+        pill(
+            "use",
+            "Use",
+            ui.on(
+                move t => {
+                    if let Error(e) := t.chooseTyped(t.typed) { t.problem = e.message() }
+                },
+            )?,
+            c.ink,
+            c.back,
+            110.0,
+        ),
+    ],
+    gap = 12.0,
+)
+
+function printers(s : Unjam, mut ui : Ui[Unjam]) : Node or Error {
+    let c := look(ui.dark)
+    let inner := ui.safeWidth - 40.0
+    if s.searching {
+        ui.jobs.request(
+            "search",
+            s.searches,
+            s.folder,
+            move folder => work.search(folder),
+            move (t, text, _percent) => {
+                let done : Search or Error := json.decode(text)
+                t.finishSearch(done ?? Search(problem = "The search ended without an answer."))
+            },
+        )
+    }
+    let mut rows : List[Node] = []
+    for (p in s.printers) {
+        rows = rows + [
+            box(
+                key = f"at-{p.host}",
+                role = "button",
+                label = p.name,
+                msg = ui.on(
+                    move t => { t.choose(p)? },
+                )?,
+                cursor = 1,
+                width = inner,
+                padding = 18.0,
+                gap = 2.0,
+                radius = 22.0,
+                fillColor = c.card,
+                children =
+                    [
+                        say(p.name, 20.0, c.ink),
+                        say(
+                            if p.scan == 0 then "Prints"
+                                else if p.print == 0 then "Scans" else "Prints and scans",
+                            15.0,
+                            c.mute,
+                            500.0,
+                        ),
+                    ],
+            )
+        ]
+    }
+    let about :=
+        if s.problem != "" then s.problem
+        else if s.searching then "Looking on this network…"
+        else if s.printers.isEmpty() then "None answered. Is it on, and on the same Wi-Fi?"
+        else "On this network"
+    column(
+        [
+            column(
+                [say("Printers", 30.0, c.ink, 700.0), say(about, 17.0, c.mute, 500.0)],
+                gap = 2.0,
+            ),
+            field(s, ui, c, inner)?,
+            scroll(rows, height = ui.safeHeight - 262.0, key = "printers", gap = 10.0),
+            row(
+                [
+                    pill(
+                        "again",
+                        "Look again",
+                        ui.on(
+                            move t => { t.look() },
+                        )?,
+                        SKY,
+                        INK,
+                        (inner - 12.0) / 2.0,
+                    ),
+                    pill(
+                        "back",
+                        "Back",
+                        ui.on(
+                            move t => { t.cancel() },
+                        )?,
+                        c.soft,
+                        c.ink,
+                        (inner - 12.0) / 2.0,
+                    ),
+                ],
+                gap = 12.0,
+            ),
+        ],
+        width = ui.safeWidth,
+        height = ui.safeHeight,
+        padding = 20.0,
+        gap = 16.0,
+    )
+}
+
+function pages(s : Unjam, mut ui : Ui[Unjam]) : Node or Error {
+    let c := look(ui.dark)
+    let inner := ui.safeWidth - 40.0
+    let across := (inner / 190.0).floor().max(2.0)
+    let w := (inner - 12.0 * (across - 1.0)) / across
+    let h := w * 1.32
+    let third := (inner - 24.0) / 3.0
+    let add := ui.on(
+        move t => {
+            if let Error(e) := t.scan() { t.problem = e.message() }
+        },
+    )?
+    column(
+        [
+            column(
+                [
+                    say(
+                        if s.pages() == 1 then "1 page" else f"{s.pages()} pages",
+                        30.0,
+                        c.ink,
+                        700.0,
+                    ),
+                    say(
+                        if s.problem == "" then "Only on this device" else s.problem,
+                        17.0,
+                        c.mute,
+                        500.0,
+                    ),
+                ],
+                gap = 2.0,
+            ),
+            box(
+                height = ui.safeHeight - 192.0,
+                clip = true,
+                children =
+                    [
+                        scroll(
+                            [
+                                row(
+                                    gap = 12.0,
+                                    flexWrap = 1,
+                                    children =
+                                        [
+                                            ..[
+                                                box(
+                                                    key = f"page-{i + 1}",
+                                                    label = f"Page {i + 1}",
+                                                    width = w,
+                                                    height = h,
+                                                    radius = 22.0,
+                                                    clip = true,
+                                                    fillColor = WHITE,
+                                                    children = [paper(s, i, w, h)],
+                                                )
+                                                for i in 0..s.pages()
+                                            ],
+                                            box(
+                                                key = "add",
+                                                role = "button",
+                                                label = "Add page",
+                                                msg = add,
+                                                cursor = 1,
+                                                width = w,
+                                                height = h,
+                                                radius = 22.0,
+                                                fillColor = c.soft,
+                                                align = ALIGN.center,
+                                                justify = JUSTIFY.center,
+                                                children =
+                                                    [
+                                                        say("+", 44.0, c.ink),
+                                                        say("Add page", 17.0, c.ink),
+                                                    ],
+                                            ),
+                                        ],
+                                )
+                            ],
+                            height = ui.safeHeight - 192.0,
+                            key = "pages",
+                        )
+                    ],
+            ),
+            if s.isExample() {
+                pill(
+                    "done",
+                    "Done",
+                    ui.on(
+                        move t => { t.clear()? },
+                    )?,
+                    c.ink,
+                    c.back,
+                    inner,
+                )
+            } else {
+                row(
+                    [
+                        pill(
+                            "save",
+                            "Save PDF",
+                            ui.saveFile(
+                                "Scan.pdf",
+                                move (t, path) => { sheets.writePdf(t.sheets, path)? },
+                                saved = move t => { t.saved = true },
+                            )?,
+                            c.ink,
+                            c.back,
+                            third,
+                        ),
+                        pill(
+                            "print",
+                            "Print",
+                            ui.on(
+                                move (t, app) => { printView(app, paths(t), photos, SHEET)? },
+                            )?,
+                            SKY,
+                            INK,
+                            third,
+                        ),
+                        pill(
+                            "done",
+                            if s.saved then "Done" else if s.sure then "Sure?" else "Delete",
+                            ui.on(
+                                move t => {
+                                    if t.saved || t.sure { t.clear()? } else { t.sure = true }
+                                },
+                            )?,
+                            c.soft,
+                            c.ink,
+                            third,
+                        ),
+                    ],
+                    gap = 12.0,
+                )
+            },
+        ],
+        width = ui.safeWidth,
+        height = ui.safeHeight,
+        padding = 20.0,
+        gap = 18.0,
+    )
+}
+
+public function view(s : Unjam, mut ui : Ui[Unjam]) : Node or Error {
+    if s.checks > 0 {
+        ui.jobs.request(
+            "check",
+            s.checks,
+            json.encode(Order(s.printer.host, s.printer.print, s.folder)),
+            move text => work.checkup(text),
+            move (t, text, _percent) => {
+                let done : Checkup or Error := json.decode(text)
+                t.finishCheck(done ?? Checkup())
+            },
+        )
+    }
+    // Android's Back key and a swipe on an iPhone do what the button on the screen does.
+    if s.screen == Screen.Printers || s.screen == Screen.Scanning {
+        ui.onBack(
+            t => { t.cancel() },
+        )?
+    }
+    let inside :=
+        match s.screen {
+            Home => home(s, ui)?,
+            Printers => printers(s, ui)?,
+            Scanning => scanning(s, ui)?,
+            Pages => pages(s, ui)?,
+        }
+    // The engine already keeps the root clear of the clock and the home bar.
+    box(
+        width = ui.safeWidth,
+        height = ui.safeHeight,
+        fillColor = if s.screen == Screen.Scanning then MINT else look(ui.dark).back,
+        transitionMs = 200.0,
+        children = [inside],
+    )
+}

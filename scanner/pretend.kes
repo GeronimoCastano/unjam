@@ -1,0 +1,87 @@
+// A pretend scanner for tests and for trying the app without a printer. It is as strict as a real
+// one: it refuses any setting that its description does not list.
+import scanner.escl.{Answer, Line}
+import std.xml
+
+public class Pretend {
+    has Line
+    public var pages : Int
+    public var busy : Int
+    public var asked : List[String]
+    public var refused : String
+    public var pauses : Int
+    public var place : String
+    final about : String
+    var left : Int
+    new(
+        about : String,
+        pages : Int = 1,
+        busy : Int = 0,
+        place : String = "http://localhost/eSCL/ScanJobs/7",
+    ) {
+        this.about = about
+        this.pages = pages
+        this.left = pages
+        this.busy = busy
+        this.asked = []
+        this.refused = ""
+        this.pauses = 0
+        this.place = place
+    }
+
+    mut function wrong(job : String) : String or Error {
+        let settings := xml.parse(job)?
+        let about := xml.parse(this.about)?
+        let source := settings.textOf("pwg:InputSource") ?? ""
+        let duplex := settings.textOf("scan:Duplex") == Some("true")
+        let name :=
+            if source == "Platen" then "scan:PlatenInputCaps"
+            else if duplex then "scan:AdfDuplexInputCaps" else "scan:AdfSimplexInputCaps"
+        let area := match about.all(name).first() {
+            Some(a) => a,
+            None => { return "source" },
+        }
+        let holds := (names : List[String], word : String) => {
+            let mut found := false
+            for (n in names) {
+                for (e in area.all(n)) {
+                    if e.content().trim() == word { found = true }
+                }
+            }
+            found
+        }
+        if !holds(
+            ["scan:ColorMode", "scan:ColorReference"],
+            settings.textOf("scan:ColorMode") ?? "",
+        ) { return "color" }
+        let dpi := settings.textOf("scan:XResolution") ?? ""
+        let number := parseInt(dpi)?
+        let mut fits := holds(["scan:XResolution"], dpi)
+        for (r in area.all("scan:XResolutionRange")) {
+            let low := parseInt((r.textOf("scan:Min") ?? "0").trim())?
+            let high := parseInt((r.textOf("scan:Max") ?? "0").trim())?
+            if number >= low && number <= high { fits = true }
+        }
+        if fits then "" else "resolution"
+    }
+
+    @override
+    public mut function pause(_ms : Int) : void with Effects { this.pauses = this.pauses + 1 }
+
+    @override
+    public mut function ask(method : String, path : String, body : String) : Answer or
+        Error with Effects {
+            this.asked = this.asked + [f"{method} {path}"]
+            if path == "/eSCL/ScannerCapabilities" { return Answer(200, this.about.bytes()) }
+            if this.busy > 0 { this.busy = this.busy - 1; return Answer(503, "".bytes()) }
+            if method == "POST" {
+                this.refused = this.wrong(body)?
+                return if this.refused == "" then Answer(201, "".bytes(), this.place)
+                    else Answer(409, "".bytes())
+            }
+            if method == "DELETE" { return Answer(200, "".bytes()) }
+            if this.left == 0 { return Answer(404, "".bytes()) }
+            this.left = this.left - 1
+            Answer(200, f"page {this.pages - this.left}".bytes())
+        }
+}

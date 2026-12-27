@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Why the app looks at the network, for the question that macOS and iOS ask. -->
+<plist version="1.0"><dict>
+<key>NSLocalNetworkUsageDescription</key><string>Unjam finds your printer and scans over your own network.</string>
+<key>NSBonjourServices</key><array><string>_uscan._tcp</string><string>_ipp._tcp</string></array>
+</dict></plist>

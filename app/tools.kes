@@ -1,0 +1,103 @@
+// What an AI agent and a terminal can do with the app: `unjam --mcp`, `unjam --tools` and
+// `unjam --call NAME JSON`. The window shows each step.
+import app.unjam.{Screen, Unjam}
+import kui.agents.{AgentAccess, offer, tool}
+import scanner.ipp.{Level}
+import scanner.work.{Printer}
+import std.fs
+
+record Address(
+    /// The printer's name or number on the network, such as 192.168.1.20. A port may follow a colon.
+    address : String,
+)
+
+record Target(
+    /// The full path of the PDF file to write, such as /Users/ana/Desktop/contract.pdf.
+    path : String,
+    /// Replaces a file that is there already.
+    replace : Bool = false,
+)
+
+record Found(printers : List[Printer], searching : Bool, problem : String)
+
+record Status(
+    printer : String,
+    isExample : Bool,
+    state : String,
+    ink : List[Level],
+    scanning : Bool,
+    files : List[String],
+    problem : String,
+)
+
+function status(s : Unjam) : Status =
+    Status(
+        s.printer.name,
+        s.isExample(),
+        s.state,
+        s.ink,
+        s.screen == Screen.Scanning,
+        s.sheets.map(p => p.path).toList(),
+        s.problem,
+    )
+
+function save(mut s : Unjam, to : Target) : String or Error with Effects {
+    if !to.path.endsWith(".pdf") { return Error("The path must end with .pdf.") }
+    if fs.exists(to.path) && !to.replace {
+        return Error("This file exists. Pass replace = true to write over it.")
+    }
+    s.save(to.path)?
+    f"Saved {s.sheets.length()} pages to {to.path}"
+}
+
+public function tools() : AgentAccess[Unjam] = offer(
+    [
+        tool(
+            "status",
+            "The chosen printer, its state and ink from 0 to 1, whether a scan runs, and the picture file of each scanned page.",
+            s => status(s),
+            readOnly = true,
+        ),
+        tool(
+            "find_printers",
+            "Starts a search on this network. It takes 4 seconds; then call list_printers.",
+            s => { s.look() },
+        ),
+        tool(
+            "list_printers",
+            "What the last search found. Choose one with use_printer.",
+            s => Found(s.printers, s.searching, s.problem),
+            readOnly = true,
+        ),
+        tool(
+            "use_printer",
+            "Chooses the printer at an address and asks how it is. Then call status.",
+            (s, at : Address) => {
+                let known := s.printers.filter(p => p.host == at.address).first()
+                match known { Some(p) => s.choose(p)?, None => s.chooseTyped(at.address)?, }
+            },
+        ),
+        tool(
+            "scan",
+            "Starts a scan of the feeder if it holds paper, or else of the glass. The pages join those before. Call status until scanning is false.",
+            s => { s.scan()? },
+        ),
+        tool(
+            "stop_scan",
+            "Stops the scan or the search that runs now.",
+            s => { s.cancel() },
+        ),
+        tool(
+            "save_pdf",
+            "Saves all scanned pages as one PDF file.",
+            (s, to : Target) => save(s, to)?,
+        ),
+        tool(
+            "delete_pages",
+            "Removes the scanned pages from this device, for a fresh start. Files made with save_pdf stay.",
+            s => { s.clear()? },
+        ),
+    ],
+    about =
+        "Scans with the person's own printer and tells its ink. It works on the local network only.",
+)

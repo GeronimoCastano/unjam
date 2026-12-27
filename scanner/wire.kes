@@ -1,0 +1,52 @@
+boundary
+// The sockets of wire.c. Only this file knows about C.
+import c "wire.h"
+import std.c.{CInt32}
+import std.fs
+
+/// The problem after `stop`.
+public const STOPPED : String = "Stopped."
+
+/// Ends the request or the search that runs now, on another thread.
+public function stop() : void with Effects { unsafe { wire_stop() } }
+
+/// Sends `question` to a device and gives its whole reply. Both pass through files in `folder`, so a
+/// large scan never lies in memory twice.
+public function ask(
+    host : String,
+    port : Int,
+    question : Bytes,
+    folder : String,
+) : Bytes or Error with Effects {
+    let sent := folder + "question.tmp"
+    let got := folder + "answer.tmp"
+    fs.writeBytes(sent, question)?
+    let end := unsafe { wire_ask(clean(host), CInt32(port)?, sent, got) }.toInt()
+    fs.remove(sent)?
+    let reply : Bytes or Error := if end == 0 then fs.readBytes(got) else Error(said(end))
+    if fs.exists(got) { fs.remove(got)? }
+    reply
+}
+
+/// The services that answer on this network: one line each with service, name, host and port.
+public function look(ms : Int, folder : String) : String or Error with Effects {
+    let got := folder + "found.tmp"
+    let end := unsafe { wire_look(CInt32(ms)?, got) }.toInt()
+    if end != 0 { return Error(said(end)) }
+    let text := fs.readFile(got)
+    fs.remove(got)?
+    text
+}
+
+// C text ends at its first NUL.
+function clean(host : String) : String = host.replace("\u{0}", "")
+
+function said(end : Int) : String =
+    match end {
+        1 => "There is no printer at this address.",
+        2 => "The printer does not answer. Is it on, and on the same network?",
+        3 => "The printer took too long to answer.",
+        5 => STOPPED,
+        6 => "This device has no network to search.",
+        _ => "This device has no room for the scan.",
+    }

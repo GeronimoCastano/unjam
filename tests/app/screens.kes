@@ -1,0 +1,141 @@
+import app.unjam.{Screen, sample, start, view}
+import kui.testing.{testApp}
+import scanner.ipp.{Health, Level}
+import scanner.pages.{keep}
+import scanner.work.{Checkup, Printer, Scan, Search}
+import std.fs
+import std.image
+import std.test.{assertEq, assertFalse, assertTrue}
+
+@test
+function scansTwoPages() : void or Error with Effects {
+    let mut app :=
+        testApp(sample(), view, width = 390, height = 760, dark = false, onStart = start)?
+    assertTrue(app.shows("Magenta is low"))
+    app.wait(100.0)?
+    app.snapshot("build/home-start.png")?
+    app.wait(1200.0)?
+    app.snapshot("build/home-phone.png")?
+    app.click("Scan")?
+    app.wait(1100.0)?
+    app.snapshot("build/scanning-phone.png")?
+    app.wait(1500.0)?
+    assertTrue(app.shows("1 page"))
+    app.click("Add page")?
+    app.wait(2600.0)?
+    assertEq(app.state.pages(), 2)
+    app.snapshot("build/pages-phone.png")?
+    app.click("Done")?
+    assertTrue(app.state.screen == Screen.Home)
+}
+
+// The page is white on a yellow tile, so one pixel tells whether the drawing is there.
+@test
+function drawsThePageOnceItIsOut() : void or Error with Effects {
+    let mut app :=
+        testApp(sample(), view, width = 390, height = 760, dark = false, onStart = start)?
+    app.wait(100.0)?
+    app.snapshot("build/before.png")?
+    app.wait(1300.0)?
+    app.snapshot("build/after.png")?
+    // Below the printer, where the page ends up.
+    assertEq(image.read("build/before.png")?.pixel(195, 385).slice(0, 3), [255, 212, 94])
+    assertEq(image.read("build/after.png")?.pixel(195, 385).slice(0, 3), [255, 255, 255])
+}
+
+@test
+function cancelsAScan() : void or Error with Effects {
+    let mut app := testApp(sample(), view, width = 390, height = 760, onStart = start)?
+    app.click("Scan")?
+    app.wait(500.0)?
+    app.click("Cancel")?
+    app.wait(3000.0)?
+    assertEq(app.state.pages(), 0)
+    assertTrue(app.state.screen == Screen.Home)
+}
+
+@test
+function goesBack() : void or Error with Effects {
+    let mut app := testApp(sample(), view, width = 390, height = 760, onStart = start)?
+    app.click("Example printer. Choose a printer")?
+    app.back()?
+    assertTrue(app.state.screen == Screen.Home)
+    app.click("Scan")?
+    app.back()?
+    app.wait(3000.0)?
+    assertEq(app.state.pages(), 0)
+    assertTrue(app.state.screen == Screen.Home)
+}
+
+@test
+function fitsATabletAndADesktop() : void or Error with Effects {
+    let mut desk :=
+        testApp(sample(), view, width = 900, height = 560, dark = false, onStart = start)?
+    desk.wait(1300.0)?
+    desk.snapshot("build/home-desktop.png")?
+    let mut pad :=
+        testApp(sample(), view, width = 1080, height = 810, dark = true, onStart = start)?
+    pad.wait(1300.0)?
+    pad.snapshot("build/home-tablet-dark.png")?
+}
+
+@test
+function staysClearOfTheEdgesOfAPhone() : void or Error with Effects {
+    let mut app := testApp(sample(), view, width = 402, height = 874, onStart = start)?
+    app.safeArea(top = 62.0, bottom = 34.0)?
+    app.wait(1300.0)?
+    match (app.find("hero")?, app.find("ink")?) {
+        (Some(hero), Some(ink)) => {
+            assertTrue(hero.y >= 62.0)
+            assertTrue(ink.y + ink.height <= 840.0)
+        },
+        _ => assertTrue(false),
+    }
+}
+
+@test
+function choosesAPrinterAndSavesItsPages() : void or Error with Effects {
+    let mut app :=
+        testApp(sample(), view, width = 390, height = 760, dark = false, onStart = start)?
+    app.click("Example printer. Choose a printer")?
+    app.wait(50.0)?
+    assertTrue(app.state.screen == Screen.Printers)
+    app.state.finishSearch(
+        Search(
+            [
+                Printer("Brother MFC-J480DW", "10.255.255.1", 80, 631),
+                Printer("HP LaserJet 400", "10.255.255.2", print = 631),
+            ],
+        ),
+    )
+    app.wait(50.0)?
+    app.snapshot("build/printers-phone.png")?
+    app.click("HP LaserJet 400")?
+    assertTrue(app.state.screen == Screen.Home)
+    // A printer without a scanner says so, and the app stays where it is.
+    app.click("Scan")?
+    assertTrue(app.shows("no scanner"))
+    app.state.choose(Printer("Brother MFC-J480DW", "10.255.255.1", 80, 0))?
+    app.state.finishCheck(Checkup(Some(Health("", "Ready", [Level("Black", 0x17231FFF, 0.12)]))))
+    app.wait(20.0)?
+    assertTrue(app.shows("Black is low"))
+    let picture := fs.readBytes("tests/data/page.jpg")?
+    app.state.finish(
+        Scan([keep(picture, 100, app.state.folder)?, keep(picture, 100, app.state.folder)?]),
+    )
+    app.wait(400.0)?
+    assertTrue(app.shows("2 pages"))
+    app.snapshot("build/pages-real-phone.png")?
+    // Pages that nobody saved need a second tap.
+    app.click("Delete")?
+    assertTrue(app.shows("Sure?"))
+    assertTrue(fs.exists(app.state.sheets[0].path))
+    let path := app.state.folder + "out.pdf"
+    app.state.save(path)?
+    assertTrue(fs.readBytes(path)?.length() > 2 * picture.length())
+    let first := app.state.sheets[0].path
+    app.wait(20.0)?
+    app.click("Done")?
+    assertFalse(fs.exists(first))
+    assertTrue(fs.exists(path))
+}

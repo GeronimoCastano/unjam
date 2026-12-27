@@ -1,0 +1,110 @@
+// The scanned pages as files. A name holds when the page came and how finely it was scanned, so the
+// app needs no list of its own and finds its pages again after a crash.
+import std.fs
+import std.time
+
+public record Sheet(path : String, width : Int, height : Int, colors : Int, dpi : Int)
+
+/// Reads the size of a JPEG picture from its header.
+public function measure(data : Bytes) : (Int, Int, Int) or Error {
+    let none := Error("The printer sent a page that is not a JPEG picture.")
+    if data.length() < 4 || data.at(0) != 0xFF || data.at(1) != 0xD8 { return none }
+    let mut at := 2
+    while at + 9 < data.length() {
+        if data.at(at) != 0xFF { return none }
+        let kind := data.at(at + 1)
+        // Filler, and marks without a body.
+        if kind == 0xFF { at = at + 1; continue }
+        if kind == 0x01 || (kind >= 0xD0 && kind <= 0xD8) { at = at + 2; continue }
+        if kind >= 0xC0 && kind <= 0xCF && kind != 0xC4 && kind != 0xC8 && kind != 0xCC {
+            let height := data.at(at + 5) * 256 + data.at(at + 6)
+            let width := data.at(at + 7) * 256 + data.at(at + 8)
+            if width == 0 || height == 0 { return none }
+            return (width, height, data.at(at + 9))
+        }
+        at = at + 2 + data.at(at + 2) * 256 + data.at(at + 3)
+    }
+    none
+}
+
+/// Keeps a page in `folder`, which ends with a separator.
+public function keep(data : Bytes, dpi : Int, folder : String) : Sheet or Error with Effects {
+    let (width, height, colors) := measure(data)?
+    let mut stamp := (time.now() * 1000.0).floor().toInt()
+    while fs.exists(f"{folder}{stamp}-{dpi}.jpg") { stamp = stamp + 1 }
+    let path := f"{folder}{stamp}-{dpi}.jpg"
+    fs.writeBytes(path, data)?
+    Sheet(path, width, height, colors, dpi)
+}
+
+/// The pages in `folder`, oldest first. A file that is no page is left alone.
+public function all(folder : String) : List[Sheet] or Error with Effects {
+    let mut out : List[Sheet] = []
+    for (name in fs.listDir(folder)?.sorted()) {
+        if !name.endsWith(".jpg") { continue }
+        let parts := name.slice(0, name.length() - 4).split("-")
+        if parts.length() != 2 { continue }
+        let dpi := parseInt(parts[1]) ?? 0
+        if dpi <= 0 { continue }
+        let size := measure(fs.readBytes(folder + name)?)
+        match size {
+            Error(_) => {},
+            s => { out = out + [Sheet(folder + name, s[0], s[1], s[2], dpi)] },
+        }
+    }
+    out
+}
+
+/// Writes the pages as one PDF file at their real size. The pictures go in as the printer sent them,
+/// so nothing gets blurred and the file is as small as the scan.
+public function writePdf(sheets : List[Sheet], path : String) : void or Error with Effects {
+    if sheets.isEmpty() { return Error("There is no page to save.") }
+    let part := path + ".part"
+    let mut at := 0
+    let mut places : List[Int] = []
+    let head := "%PDF-1.4\n".bytes()
+    fs.writeBytes(part, head)?
+    at = head.length()
+    let kids := [f"{3 + i * 3} 0 R" for i in 0..sheets.length()].toList().join(" ")
+    let mut objects : List[String] =
+        [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            f"<< /Type /Pages /Count {sheets.length()} /Kids [{kids}] >>",
+        ]
+    for (text in objects) {
+        places = places + [at]
+        let data := f"{places.length()} 0 obj\n{text}\nendobj\n".bytes()
+        fs.appendBytes(part, data)?
+        at = at + data.length()
+    }
+    for (s in sheets) {
+        let id := places.length() + 1
+        // A PDF counts in points, 72 to an inch.
+        let w := s.width.toDouble() * 72.0 / s.dpi.toDouble()
+        let h := s.height.toDouble() * 72.0 / s.dpi.toDouble()
+        let draw := f"q {w:.2f} 0 0 {h:.2f} 0 0 cm /P Do Q"
+        let picture := fs.readBytes(s.path)?
+        let space := match s.colors { 1 => "/DeviceGray", 4 => "/DeviceCMYK", _ => "/DeviceRGB" }
+        let page :=
+            f"{id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.2f} {h:.2f}] /Contents {id + 1} 0 R /Resources << /XObject << /P {id + 2} 0 R >> >> >>\nendobj\n"
+        let contents :=
+            f"{id + 1} 0 obj\n<< /Length {draw.length()} >>\nstream\n{draw}\nendstream\nendobj\n"
+        let image :=
+            f"{id + 2} 0 obj\n<< /Type /XObject /Subtype /Image /Width {s.width} /Height {s.height} /ColorSpace {space} /BitsPerComponent 8 /Filter /DCTDecode /Length {picture.length()} >>\nstream\n"
+        let end := "\nendstream\nendobj\n"
+        places = places + [at, at + page.length(), at + page.length() + contents.length()]
+        fs.appendFile(part, page + contents + image)?
+        fs.appendBytes(part, picture)?
+        fs.appendFile(part, end)?
+        at =
+            at +
+                page.length() + contents.length() + image.length() + picture.length() + end.length()
+    }
+    let mut table := f"xref\n0 {places.length() + 1}\n0000000000 65535 f \n"
+    for (place in places) { table = table + f"{place}".padStart(10, "0") + " 00000 n \n" }
+    fs.appendFile(
+        part,
+        table + f"trailer\n<< /Size {places.length() + 1} /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n",
+    )?
+    fs.rename(part, path)?
+}

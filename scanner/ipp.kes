@@ -1,0 +1,124 @@
+// Asks a printer how it is, in the protocol that every network printer of the last twenty years
+// speaks: its name, whether it is ready, and how much ink or toner is left.
+import std.binary.{BinaryReader, BinaryWriter}
+
+public record Level(name : String, color : Int, part : double)
+
+public record Health(name : String, state : String, levels : List[Level])
+
+const ASKED : List[String] =
+    [
+        "printer-make-and-model",
+        "printer-state",
+        "marker-names",
+        "marker-types",
+        "marker-colors",
+        "marker-levels",
+    ]
+
+function put(mut out : BinaryWriter, tag : Int, name : String, value : String) : void {
+    out.u8(tag)
+    out.u16be(name.bytes().length())
+    out.text(name)
+    out.u16be(value.bytes().length())
+    out.text(value)
+}
+
+/// The question, for POST to `/ipp/print` as `application/ipp`.
+public function question(host : String) : Bytes {
+    let mut out := BinaryWriter()
+    out.u16be(0x0200)
+    out.u16be(0x000B)
+    out.u32be(1)
+    out.u8(1)
+    put(out, 0x47, "attributes-charset", "utf-8")
+    put(out, 0x48, "attributes-natural-language", "en")
+    put(out, 0x45, "printer-uri", f"ipp://{host}/ipp/print")
+    for (i in 0..ASKED.length()) {
+        put(out, 0x44, if i == 0 then "requested-attributes" else "", ASKED[i])
+    }
+    out.u8(3)
+    out.toBytes()
+}
+
+/// Reads the reply of a printer. Levels that it does not know are left out.
+public function health(reply : Bytes) : Health or Error {
+    let mut r := BinaryReader(reply)
+    let _version := r.u16be()?
+    let status := r.u16be()?
+    if status >= 0x0100 { return Error("The printer does not say how it is.") }
+    let _id := r.u32be()?
+    let mut name := ""
+    let mut words : Map[String, List[String]] = Map()
+    let mut numbers : Map[String, List[Int]] = Map()
+    while r.remaining() > 0 {
+        let tag := r.u8()?
+        if tag == 3 { break }
+        if tag < 16 { continue }
+        let size := r.u16be()?
+        if size > 0 { name = r.text(size)? }
+        let length := r.u16be()?
+        if (tag == 0x21 || tag == 0x23) && length == 4 {
+            numbers = numbers.put(name, (numbers.get(name) ?? []) + [r.i32be()?])
+        } else {
+            let value := r.bytes(length)?
+            if ASKED.contains(name) {
+                words = words.put(name, (words.get(name) ?? []) + [value.decodeUtf8() ?? ""])
+            }
+        }
+    }
+    let names := words.get("marker-names") ?? []
+    let kinds := words.get("marker-types") ?? []
+    let colors := words.get("marker-colors") ?? []
+    let levels := numbers.get("marker-levels") ?? []
+    let mut out : List[Level] = []
+    for (i in 0..names.length().min(levels.length())) {
+        let kind := if i < kinds.length() then kinds[i] else ""
+        // A drum or a waste box is not ink, and a negative level means that the printer cannot tell.
+        if levels[i] < 0 ||
+            levels[i] > 100 || !(kind == "" || kind.contains("ink") || kind.contains("toner")) {
+                continue
+            }
+        if kind.toLower().contains("waste") { continue }
+        out =
+            out +
+                [
+                    Level(
+                        plain(names[i]),
+                        color(if i < colors.length() then colors[i] else ""),
+                        levels[i].toDouble() / 100.0,
+                    )
+                ]
+    }
+    Health(
+        (words.get("printer-make-and-model") ?? [""])[0],
+        match (numbers.get("printer-state") ?? [0])[0] {
+            3 => "Ready",
+            4 => "Printing",
+            5 => "Needs attention",
+            _ => "On",
+        },
+        out,
+    )
+}
+
+// "Black Toner Cartridge HP CF410A" says Black.
+function plain(name : String) : String {
+    for (word in ["Black", "Cyan", "Magenta", "Yellow"]) {
+        if name.toLower().contains(word.toLower()) { return word }
+    }
+    if name.length() > 14 then name.slice(0, 13).trim() + "…" else name
+}
+
+// A cartridge with several colors says #00FFFF#FF00FF#FFFF00.
+function color(text : String) : Int {
+    if text.length() != 7 || !text.startsWith("#") { return 0x9AA5A1FF }
+    match parseInt(text.slice(1, 7), 16) {
+        Error(_) => 0x9AA5A1FF,
+        0 => 0x17231FFF,
+        0x00FFFF => 0x2FA7DEFF,
+        0xFF00FF => 0xE2518FFF,
+        0xFFFF00 => 0xFFD45EFF,
+        n => n * 256 + 255,
+    }
+}

@@ -1,0 +1,92 @@
+// Reads one HTTP reply that came in whole. Printers speak plain HTTP/1.1 on the local network.
+import scanner.escl.{Answer}
+
+const LINE : String = "\r\n"
+
+/// The bytes of a request. The device closes the connection when it has answered.
+public function request(
+    host : String,
+    method : String,
+    path : String,
+    kind : String,
+    body : Bytes,
+) : Bytes {
+    let about := if kind == "" then "" else f"Content-Type: {kind}{LINE}"
+    let size := if method == "POST" then f"Content-Length: {body.length()}{LINE}" else ""
+    f"{method} {path} HTTP/1.1{LINE}Host: {host}{LINE}Connection: close{LINE}{about}{size}{LINE}".bytes().concat(
+        body,
+    )
+}
+
+function broken() : Error = Error("The printer sent an answer that Unjam cannot read.")
+
+/// The status, the body and the place of a new job.
+public function parse(all : Bytes) : Answer or Error {
+    let mut data := all
+    while true {
+        let end := match data.index("\r\n\r\n".bytes()) {
+            Some(n) => n,
+            None => { return broken() },
+        }
+        let head := latin(data.slice(0, end)).split(LINE)
+        let words := head[0].split(" ")
+        if !head[0].startsWith("HTTP/") || words.length() < 2 { return broken() }
+        let status := parseInt(words[1])?
+        let body := data.slice(end + 4, data.length())
+        // 100 Continue comes before the reply itself.
+        if status >= 100 && status < 200 { data = body; continue }
+        let chunked := (value(head, "transfer-encoding") ?? "").toLower().contains("chunked")
+        let whole := if chunked { joined(body)? } else {
+            match value(head, "content-length") {
+                None => body,
+                Some(size) => {
+                    let n := parseInt(size)?
+                    if n < 0 || body.length() < n {
+                        return Error("The connection to the printer broke. Try again.")
+                    }
+                    body.slice(0, n)
+                },
+            }
+        }
+        return Answer(status, whole, value(head, "location") ?? "")
+    }
+}
+
+// The head of a reply is ASCII. A stray byte must not end the scan.
+function latin(head : Bytes) : String =
+    match head.decodeUtf8() {
+        Error(_) =>
+            (Bytes(head.toList().map(b => if b < 128 then b else 63).toList()) ?? "".bytes()).decodeUtf8() ??
+                "",
+        text => text,
+    }
+
+function value(head : List[String], name : String) : Option[String] {
+    for (line in head) {
+        if let Some(at) := line.index(":") {
+            if line.slice(0, at).trim().toLower() == name {
+                return Some(line.slice(at + 1, line.length()).trim())
+            }
+        }
+    }
+    None
+}
+
+function joined(body : Bytes) : Bytes or Error {
+    let mut out := "".bytes()
+    let mut at := 0
+    while true {
+        let end := match body.index("\r\n".bytes(), at) {
+            Some(n) => n,
+            None => { return broken() },
+        }
+        let size := parseInt(latin(body.slice(at, end)).split(";")[0].trim(), 16)?
+        if size == 0 { return out }
+        if size < 0 || end + 2 + size > body.length() {
+            return Error("The connection to the printer broke. Try again.")
+        }
+        out = out.concat(body.slice(end + 2, end + 2 + size))
+        at = end + 4 + size
+    }
+    out
+}

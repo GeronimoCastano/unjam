@@ -1,0 +1,81 @@
+// Each file in devices/ is what a real printer says about itself. The pretend scanner refuses any
+// setting that is not in that file, so a pass means that a scan asks only for what the device offers.
+import scanner.escl.{describe, find, jobPath, scan, settings}
+import scanner.pretend.{Pretend}
+import std.fs
+import std.test.{assertEq, assertTrue}
+
+const DEVICES : List[String] = ["hp-laserjet-mfp-m426fdn", "kyocera-ecosys-m2040dn", "xerox-b235"]
+
+function about(name : String) : String or Error with Effects = fs.readFile(f"devices/{name}.xml")
+
+@test
+function scansFromEverySourceOfEveryDevice() : void or Error with Effects {
+    for (name in DEVICES) {
+        for (source in describe(about(name)?)?.sources) {
+            for (color in [true, false]) {
+                for (dpi in [75, 300, 1200]) {
+                    let mut device :=
+                        Pretend(about(name)?, if source.kind == "Platen" then 1 else 3)
+                    let found := find(device)?
+                    let mut pages := 0
+                    let count := scan(
+                        device,
+                        found,
+                        settings(source, color, dpi)?,
+                        _page => { pages = pages + 1 },
+                    )?
+                    assertEq(device.refused, "")
+                    assertEq(count, device.pages)
+                    assertEq(pages, device.pages)
+                }
+            }
+        }
+    }
+}
+
+@test
+function waitsForABusyPrinter() : void or Error with Effects {
+    let mut device := Pretend(about(DEVICES[0])?, 1, 3)
+    let found := find(device)?
+    assertEq(scan(device, found, settings(found.sources[0])?, _page => {})?, 1)
+    assertEq(device.pauses, 3)
+}
+
+@test
+function givesUpOnAPrinterThatStaysBusy() : void or Error with Effects {
+    let mut device := Pretend(about(DEVICES[0])?, 1, 100000)
+    let found := find(device)?
+    match scan(device, found, settings(found.sources[0])?, _page => {}) {
+        Error(why) => assertTrue(why.message().contains("busy")),
+        _ => assertTrue(false),
+    }
+}
+
+@test
+function saysThatTheFeederIsEmpty() : void or Error with Effects {
+    let mut device := Pretend(about("kyocera-ecosys-m2040dn")?, 0)
+    let found := find(device)?
+    let feeder := match found.source("Feeder") {
+        Some(s) => s,
+        None => { return Error("no feeder") },
+    }
+    match scan(device, found, settings(feeder)?, _page => {}) {
+        Error(why) => assertTrue(why.message().contains("feeder is empty")),
+        _ => assertTrue(false),
+    }
+}
+
+@test
+function readsTheJobFromAnyAddress() : void or Error {
+    for (
+        place in [
+            "http://localhost/eSCL/ScanJobs/7",
+            "http://[fe80::1%25en0]:80/eSCL/ScanJobs/7/",
+            "/eSCL/ScanJobs/7",
+        ]
+    ) {
+        assertEq(jobPath(place)?, "/eSCL/ScanJobs/7")
+    }
+    match jobPath("http://localhost/") { Error(_) => {}, _ => assertTrue(false) }
+}

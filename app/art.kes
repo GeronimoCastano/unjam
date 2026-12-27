@@ -1,0 +1,47 @@
+// The drawings, as SVG: flat colors and one dark outline.
+const LINE : String =
+    "stroke='#17231F' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'"
+
+function picture(w : Int, h : Int, inner : String) : String =
+    f"<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}' viewBox='0 0 {w} {h}'>{inner}</svg>"
+
+/// The printer behind its page, 220 by 196.
+public function printer() : String =
+    picture(
+        220,
+        196,
+        f"<rect x='58' y='4' width='104' height='70' rx='8' fill='#fff' {LINE}/><rect x='14' y='50' width='192' height='92' rx='24' fill='#fff' {LINE}/><circle cx='178' cy='78' r='6' fill='#4FC08A' {LINE}/><rect x='36' y='75' width='44' height='7' rx='3.5' fill='#17231F'/>",
+    )
+
+public function slot() : String =
+    picture(152, 11, "<rect width='152' height='11' rx='5.5' fill='#17231F'/>")
+
+/// The page that comes out, 116 by 80.
+public function page() : String =
+    picture(
+        116,
+        80,
+        f"<rect x='1.75' y='1.75' width='112.5' height='76.5' rx='5' fill='#fff' {LINE}/><circle cx='26' cy='28' r='12' fill='#FFD45E'/><rect x='48' y='18' width='52' height='6' rx='3' fill='#17231F'/><rect x='48' y='32' width='38' height='6' rx='3' fill='#B5DCF6'/><rect x='14' y='54' width='86' height='6' rx='3' fill='#BFE6D0'/>",
+    )
+
+public function printIcon() : String =
+    picture(
+        48,
+        48,
+        f"<rect x='13' y='3' width='22' height='16' rx='3' fill='#fff' {LINE}/><rect x='3' y='14' width='42' height='22' rx='8' fill='#fff' {LINE}/><rect x='13' y='28' width='22' height='17' rx='3' fill='#FFD45E' {LINE}/>",
+    )
+
+public function scanIcon() : String =
+    picture(
+        48,
+        48,
+        f"<rect x='10' y='4' width='28' height='40' rx='6' fill='#fff' {LINE}/><rect x='1' y='22' width='46' height='5' rx='2.5' fill='#F0583F'/>",
+    )
+
+/// The page on the glass, 270 by 367.
+public function sheet() : String =
+    picture(
+        270,
+        367,
+        "<rect width='270' height='367' fill='#fff'/><circle cx='57' cy='59' r='29' fill='#FFD45E'/><rect x='104' y='38' width='130' height='12' rx='6' fill='#17231F'/><rect x='104' y='64' width='94' height='12' rx='6' fill='#B5DCF6'/><rect x='28' y='122' width='214' height='12' rx='6' fill='#D8E2E0'/><rect x='28' y='154' width='193' height='12' rx='6' fill='#D8E2E0'/><rect x='28' y='186' width='205' height='12' rx='6' fill='#D8E2E0'/><rect x='28' y='218' width='128' height='12' rx='6' fill='#D8E2E0'/><rect x='28' y='258' width='214' height='81' rx='12' fill='#BFE6D0'/>",
+    )

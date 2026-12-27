@@ -1,0 +1,210 @@
+// The parts between a request and a file: replies, ink, pages and PDF.
+import scanner.escl
+import scanner.ipp
+import scanner.pages.{Sheet, all, keep, measure, writePdf}
+import scanner.reply
+import scanner.work.{Order, address, printers, scanTo}
+import std.binary.{BinaryWriter}
+import std.fs
+import std.process
+import std.test.{assertEq, assertTrue}
+
+function folder() : String with Effects = (process.env("KESTREL_TEST_FOLDER") ?? ".") + "/"
+
+// The start of a JPEG picture of 850 by 1100, enough for its size.
+function picture() : Bytes or Error =
+    Bytes(
+        [
+            255,
+            216,
+            255,
+            224,
+            0,
+            4,
+            74,
+            70,
+            255,
+            192,
+            0,
+            17,
+            8,
+            4,
+            76,
+            3,
+            82,
+            3,
+            1,
+            17,
+            0,
+            2,
+            17,
+            0,
+            3,
+            17,
+            0,
+            255,
+            217,
+        ],
+    )
+
+class Feeder {
+    has escl.Line
+    public var left : Int
+    public var asked : String = ""
+    public var ended : Bool = false
+    final about : String
+    final breaks : Bool
+    new(about : String, left : Int, breaks : Bool = false) {
+        this.about = about; this.left = left; this.breaks = breaks
+    }
+    @override
+    public mut function pause(_ms : Int) : void with Effects {}
+    @override
+    public mut function ask(method : String, path : String, body : String) : escl.Answer or
+        Error with Effects {
+            if path.endsWith("Capabilities") { return escl.Answer(200, this.about.bytes()) }
+            if path.endsWith("Status") {
+                return escl.Answer(
+                    200,
+                    (if this.left > 0 then "<s>ScannerAdfLoaded</s>" else "<s>ScannerAdfEmpty</s>").bytes(),
+                )
+            }
+            if method == "POST" {
+                this.asked = body; return escl.Answer(201, "".bytes(), "/eSCL/ScanJobs/3")
+            }
+            if method == "DELETE" { this.ended = true; return escl.Answer(200, "".bytes()) }
+            if this.left == 0 && this.breaks {
+                return Error("The connection to the printer broke. Try again.")
+            }
+            if this.left == 0 && this.asked.contains("Feeder") {
+                return escl.Answer(404, "".bytes())
+            }
+            this.left = this.left - 1
+            escl.Answer(200, picture()?)
+        }
+}
+
+@test
+function readsReplies() : void or Error {
+    let whole :=
+        reply.parse(
+            "HTTP/1.1 201 Created\r\nLOCATION: http://x/eSCL/ScanJobs/1\r\nContent-Length: 2\r\n\r\nokmore".bytes(),
+        )?
+    assertEq(
+        (whole.status, whole.place, whole.body.decodeUtf8()?),
+        (201, "http://x/eSCL/ScanJobs/1", "ok"),
+    )
+    let parts :=
+        reply.parse(
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=b\r\nabc\r\nA\r\n0123456789\r\n0\r\n\r\n".bytes(),
+        )?
+    assertEq((parts.status, parts.body.decodeUtf8()?), (200, "abc0123456789"))
+    assertEq(reply.parse("HTTP/1.0 200 OK\r\n\r\nto the end".bytes())?.body.length(), 10)
+    for (
+        bad in [
+            "",
+            "hello",
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFF\r\nabc\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-5\r\nabc\r\n",
+            "HTTP/1.1 two OK\r\n\r\n",
+        ]
+    ) {
+        match reply.parse(bad.bytes()) { Error(_) => {}, _ => assertEq(bad, "refused") }
+    }
+}
+
+function attribute(mut out : BinaryWriter, tag : Int, name : String, values : List[String]) : void {
+    for (i in 0..values.length()) {
+        out.u8(tag)
+        let key := if i == 0 then name else ""
+        out.u16be(key.length())
+        out.text(key)
+        if tag == 0x21 { out.u16be(4); out.i32be(parseInt(values[i]) ?? 0) } else {
+            out.u16be(values[i].length())
+            out.text(values[i])
+        }
+    }
+}
+
+@test
+function readsInk() : void or Error {
+    let mut out := BinaryWriter()
+    out.u16be(0x0200)
+    out.u16be(0)
+    out.u32be(1)
+    out.u8(4)
+    attribute(out, 0x41, "printer-make-and-model", ["Office 9000"])
+    attribute(out, 0x23, "printer-state", [])
+    attribute(
+        out,
+        0x42,
+        "marker-names",
+        ["Black Cartridge", "Cyan", "Waste Toner", "Yellow", "Magenta"],
+    )
+    attribute(
+        out,
+        0x44,
+        "marker-types",
+        ["ink-cartridge", "ink", "waste-toner", "ink", "toner-cartridge"],
+    )
+    attribute(out, 0x42, "marker-colors", ["#000000", "#00FFFF", "none", "#FFFF00", "#FF00FF"])
+    attribute(out, 0x21, "marker-levels", ["40", "7", "90", "-2", "100"])
+    out.u8(3)
+    let h := ipp.health(out.toBytes())?
+    assertEq(h.name, "Office 9000")
+    assertEq(h.levels.map(l => l.name).toList(), ["Black", "Cyan", "Magenta"])
+    assertEq(h.levels[1].part, 0.07)
+    // A reply that stops in the middle is an error, never a crash.
+    let data := out.toBytes()
+    for (n in 0..data.length() - 1) { let _ := ipp.health(data.slice(0, n)) }
+}
+
+@test
+function joinsTheServicesOfAPrinter() : void or Error {
+    let found :=
+        printers(
+            "print\tOffice\t10.0.0.5\t631\nscan\tOffice\t10.0.0.5\t80\nprint\tAttic\t10.0.0.9\t631\nbroken\n",
+        )
+    assertEq(found.map(p => p.name).toList(), ["Attic", "Office"])
+    assertEq((found[1].scan, found[1].print), (80, 631))
+    assertEq(address(" http://printer.local:8080/index ")?, ("printer.local", 8080))
+    assertEq(address("192.168.1.20")?, ("192.168.1.20", 80))
+    for (bad in ["", "a b", "x:99999", "x:y", "a:1:2", "x\r\nHost: y"]) {
+        match address(bad) { Error(_) => {}, _ => assertEq(bad, "refused") }
+    }
+}
+
+@test
+function scansTheFeederIntoOnePdf() : void or Error with Effects {
+    let about := fs.readFile("devices/hp-laserjet-mfp-m426fdn.xml")?
+    let mut line := Feeder(about, 3)
+    let done := scanTo(line, Order("x", 80, folder()))
+    assertEq((done.problem, done.sheets.length()), ("", 3))
+    assertTrue(line.asked.contains("Feeder"))
+    assertEq(all(folder())?.length(), 3)
+    let path := folder() + "out.pdf"
+    writePdf(done.sheets, path)?
+    let data := fs.readBytes(path)?
+    // Each place in the table points at its object.
+    let table := data.index("xref\n".bytes()) ?? 0
+    let lines := data.slice(table, data.length()).decodeUtf8()?.lines()
+    for (i in 1..12) {
+        let at := parseInt(lines[2 + i].slice(0, 10))?
+        assertEq(data.slice(at, at + f"{i} 0 obj".length()).decodeUtf8()?, f"{i} 0 obj")
+    }
+    assertEq(measure(picture()?)?, (850, 1100, 3))
+}
+
+@test
+function takesTheGlassWhenTheFeederIsEmptyAndKeepsPagesBeforeAProblem() : void or Error with Effects {
+    let about := fs.readFile("devices/hp-laserjet-mfp-m426fdn.xml")?
+    let mut glass := Feeder(about, 0)
+    assertEq(scanTo(glass, Order("x", 80, folder())).sheets.length(), 1)
+    assertTrue(glass.asked.contains("Platen"))
+    let mut broken := Feeder(about, 2, true)
+    let done := scanTo(broken, Order("x", 80, folder()))
+    assertEq(done.sheets.length(), 2)
+    assertTrue(done.problem.contains("broke"))
+    assertTrue(broken.ended)
+}

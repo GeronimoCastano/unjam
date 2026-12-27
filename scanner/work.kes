@@ -1,0 +1,154 @@
+// What runs beside the window: looking for printers, asking one how it is, and scanning. Each takes and
+// gives text, because that is what a job of the app can carry.
+import scanner.escl
+import scanner.ipp
+import scanner.net.{Net}
+import scanner.pages.{Sheet, keep}
+import scanner.wire
+import std.fs
+import std.json
+
+public record Printer(name : String, host : String, scan : Int = 0, print : Int = 0)
+
+public record Order(
+    host : String,
+    port : Int,
+    folder : String,
+    color : Bool = true,
+    dpi : Int = 300,
+)
+
+public record Search(printers : List[Printer] = [], problem : String = "")
+
+public record Scan(sheets : List[Sheet] = [], problem : String = "")
+
+public record Checkup(health : Option[ipp.Health] = None, problem : String = "")
+
+/// Joins the services of one device into one printer.
+public function printers(text : String) : List[Printer] {
+    let mut out : List[Printer] = []
+    for (line in text.lines()) {
+        let parts := line.split("\t")
+        if parts.length() != 4 { continue }
+        let port := match parseInt(parts[3]) {
+            Error(_) => { continue },
+            n => n,
+        }
+        let old := out.filter(p => p.host == parts[2]).first() ?? Printer(parts[1], parts[2])
+        let now := if parts[0] == "scan" then old.update(scan = port) else old.update(print = port)
+        out = out.filter(p => p.host != parts[2]).toList() + [now]
+    }
+    out.sorted(key = p => p.name)
+}
+
+/// The host and the port that someone typed, as in `192.168.1.20` or `printer.local:8080`.
+public function address(typed : String) : (String, Int) or Error {
+    let mut text := typed.trim()
+    if text.startsWith("http://") { text = text.slice(7, text.length()) }
+    text = text.split("/")[0]
+    let parts := text.split(":")
+    let port : Int or Error := if parts.length() == 2 then parseInt(parts[1]) else 80
+    let fits :=
+        parts[0] != "" &&
+            parts.length() <= 2 &&
+            parts[0].toList().all(
+                c =>
+                    c == "." ||
+                        c == "-" ||
+                        c == "_" ||
+                        (c >= "0" && c <= "9") || (c.toLower() >= "a" && c.toLower() <= "z"),
+            )
+    match port {
+        Error(_) => Error("An address looks like 192.168.1.20."),
+        n => if fits && n > 0 && n < 65536 { (parts[0], n) } else {
+            Error("An address looks like 192.168.1.20.")
+        },
+    }
+}
+
+public function search(folder : String) : (String, Int) with Effects =
+    (
+        json.encode(
+            match wire.look(4000, folder) {
+                Error(e) => Search(problem = e.message()),
+                text => Search(printers(text)),
+            },
+        ),
+        100,
+    )
+
+function check(o : Order) : ipp.Health or Error with Effects {
+    let mut line := Net(o.host, o.port, o.folder)
+    let answer := line.send("POST", "/ipp/print", "application/ipp", ipp.question(o.host))?
+    if answer.status != 200 { return Error("The printer does not say how it is.") }
+    ipp.health(answer.body)?
+}
+
+public function checkup(text : String) : (String, Int) with Effects {
+    let order : Order or Error := json.decode(text)
+    let done := match order {
+        Error(e) => Checkup(problem = e.message()),
+        o =>
+            match check(o) {
+                Error(e) => Checkup(problem = e.message()),
+                health => Checkup(Some(health)),
+            },
+    }
+    (json.encode(done), 100)
+}
+
+/// Takes the feeder when it holds paper, and the glass otherwise.
+public function choose(device : escl.Device, status : String) : escl.Source {
+    match (device.source("Feeder"), device.source("Platen")) {
+        (Some(feeder), Some(glass)) =>
+            if status.contains("ScannerAdfLoaded") then feeder else glass,
+        _ => device.sources[0],
+    }
+}
+
+/// Scans to files. Pages that came before a problem stay.
+public function scanTo(mut line : &dyn escl.Line, o : Order) : Scan with Effects {
+    let mut sheets : List[Sheet] = []
+    let end := pull(
+        line,
+        o,
+        sheet => { sheets = sheets + [sheet] },
+    )
+    let problem := match end { Error(e) => e.message(), _ => "" }
+    if problem != wire.STOPPED && !isCancelled() { return Scan(sheets, problem) }
+    // Nobody waits for the pages of a scan that someone stopped.
+    for (s in sheets) { let _ := fs.remove(s.path) }
+    Scan()
+}
+
+function pull(
+    mut line : &dyn escl.Line,
+    o : Order,
+    mut kept : Sheet -> void with Effects,
+) : void or Error with Effects {
+    let device := escl.find(line)?
+    let status :=
+        match line.ask("GET", "/eSCL/ScannerStatus", "") {
+            Error(_) => "",
+            answer => answer.body.decodeUtf8() ?? "",
+        }
+    let s := escl.settings(choose(device, status), o.color, o.dpi)?
+    let _ := escl.scan(
+        line,
+        device,
+        s,
+        data => { kept(keep(data, s.dpi, o.folder)?) },
+    )?
+}
+
+public function scan(text : String) : (String, Int) with Effects {
+    let order : Order or Error := json.decode(text)
+    let done := match order {
+        Error(e) => Scan(problem = e.message()),
+        o => {
+            let mut line := Net(o.host, o.port, o.folder)
+            scanTo(line, o)
+        },
+    }
+    (json.encode(done), 100)
+}

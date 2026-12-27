@@ -1,0 +1,44 @@
+// The way to a real device, over the local network.
+import scanner.escl.{Answer, Line}
+import scanner.reply
+import scanner.wire
+import std.time
+
+/// Where a device listens. `folder` ends with a separator and takes what is in transit.
+public class Net {
+    has Line
+    final host : String
+    final port : Int
+    final folder : String
+    new(host : String, port : Int, folder : String) {
+        this.host = host
+        this.port = port
+        this.folder = folder
+    }
+
+    public function send(
+        method : String,
+        path : String,
+        kind : String,
+        body : Bytes,
+    ) : Answer or Error with Effects =
+        reply.parse(
+            wire.ask(
+                this.host,
+                this.port,
+                reply.request(f"{this.host}:{this.port}", method, path, kind, body),
+                this.folder,
+            )?,
+        )
+
+    @override
+    public mut function ask(method : String, path : String, body : String) : Answer or
+        Error with Effects {
+            // Someone who stopped the scan gets no further page, but the printer still hears of it.
+            if isCancelled() && method != "DELETE" { return Error(wire.STOPPED) }
+            this.send(method, path, if body == "" then "" else "text/xml", body.bytes())?
+        }
+
+    @override
+    public mut function pause(ms : Int) : void with Effects { time.sleep(ms.toDouble() / 1000.0) }
+}
